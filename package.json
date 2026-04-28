@@ -1,0 +1,37 @@
+{
+  "name": "void-vault",
+  "version": "1.0.0",
+  "description": "Personal cloud storage using Discord as backend",
+  "scripts": {
+    "start:bot": "node bot/index.js",
+    "start:server": "node server/index.js",
+    "start:frontend": "cd frontend && npx next start",
+    "dev": "concurrently \"nodemon bot/index.js\" \"nodemon server/index.js\" \"cd frontend && npx next dev\"",
+    "dev:server": "nodemon server/index.js",
+    "dev:bot": "nodemon bot/index.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.0",
+    "bcryptjs": "^3.0.3",
+    "concurrently": "^9.0.0",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "discord.js": "^14.16.0",
+    "dotenv": "^16.4.0",
+    "express": "^4.21.0",
+    "express-async-errors": "^3.1.1",
+    "helmet": "^8.0.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^8.8.0",
+    "multer": "^1.4.5-lts.1",
+    "nodemon": "^3.1.0",
+    "otplib": "^13.4.0",
+    "p-limit": "^3.1.0",
+    "p-retry": "^4.6.2",
+    "passport": "^0.7.0",
+    "passport-google-oauth20": "^2.0.0",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.34.5",
+    "uuid": "^10.0.0"
+  }
+}
