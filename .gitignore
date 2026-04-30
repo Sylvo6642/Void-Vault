@@ -3,3 +3,7 @@ node_modules/
 /tmp/
 frontend/.next/
 frontend/node_modules/
+CREATE.md
+DEPLOY.md
+PHASE_2.md
+PHASE_3.md
