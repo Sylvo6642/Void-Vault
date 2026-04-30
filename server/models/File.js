@@ -8,6 +8,7 @@ const fileSchema = new mongoose.Schema({
   totalSize: Number,
   totalChunks: Number,
   chunkMessageIds: [String],
+  chunkChannelIds: [String],
   status: {
     type: String,
     enum: ['pending', 'complete', 'failed'],

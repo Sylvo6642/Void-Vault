@@ -15,7 +15,7 @@ const cookieParser = require('cookie-parser');
 const { v4: uuidv4 } = require('uuid');
 const pLimit = require('p-limit');
 const pRetry = require('p-retry');
-const { client } = require('../bot/index');
+const { client, clients, getNextClient, getNextBot } = require('../bot/index');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -67,10 +67,9 @@ const upload = multer({ storage });
 
 const uploadProgress = new Map();
 
-function getChannel() {
-  const channelId = process.env.DISCORD_CHANNEL_ID;
-  const channel = client.channels.cache.get(channelId);
-  if (!channel) throw new Error('Discord channel not found');
+function getChannel(c = client, channelId = process.env.DISCORD_CHANNEL_ID) {
+  const channel = c.channels.cache.get(channelId);
+  if (!channel) throw new Error(`Discord channel ${channelId} not found`);
   return channel;
 }
 
@@ -115,7 +114,10 @@ app.post('/api/upload', authMiddleware, upload.single('file'), async (req, res) 
 
     const limit = pLimit(DISCORD_CONCURRENCY);
     const chunkMessageIds = new Array(totalChunks);
+    const chunkChannelIds = new Array(totalChunks);
     let chunksUploaded = 0;
+    let bytesUploaded = 0;
+    const uploadStart = Date.now();
     const fd = fs.openSync(filePath, 'r');
 
     try {
@@ -125,22 +127,40 @@ app.post('/api/upload', authMiddleware, upload.single('file'), async (req, res) 
         const end = Math.min(start + CHUNK_SIZE, size);
         const chunkLen = end - start;
 
+        const chunkBot = getNextBot();
         tasks.push(
           limit(() =>
             pRetry(
               async () => {
+                const chunkStart = Date.now();
                 const buf = Buffer.alloc(chunkLen);
                 fs.readSync(fd, buf, 0, chunkLen, start);
+                const encryptMs = Date.now() - chunkStart;
                 const encrypted = serverEncrypt(buf);
-                const msg = await channel.send({
+                const sendStart = Date.now();
+                const ch = getChannel(chunkBot.client, chunkBot.channelId);
+                const msg = await ch.send({
                   files: [{ attachment: encrypted, name: `${fileId}_chunk_${i}` }],
                 });
+                const discordMs = Date.now() - sendStart;
+                const chunkMs = Date.now() - chunkStart;
+                console.log(`[DISCORD] chunk ${i} | bot: ${chunkBot.client.user?.tag} | channel: ${chunkBot.channelId} | msg: ${msg.id} | encrypt: ${encryptMs}ms | discord RTT: ${discordMs}ms`);
                 chunkMessageIds[i] = msg.id;
+                chunkChannelIds[i] = chunkBot.channelId;
                 chunksUploaded++;
+                bytesUploaded += chunkLen;
                 uploadProgress.set(fileId, { chunksUploaded, totalChunks, status: 'uploading' });
-                console.log(`[UPLOAD] ${originalname} — chunk ${chunksUploaded}/${totalChunks} sent to Discord`);
+
+                const elapsedSec = (Date.now() - uploadStart) / 1000;
+                const mbps = ((bytesUploaded / 1024 / 1024) / elapsedSec).toFixed(2);
+                const chunkMB = (chunkLen / 1024 / 1024).toFixed(1);
+                const chunkSpeed = (chunkLen / 1024 / 1024 / (chunkMs / 1000)).toFixed(2);
+                const eta = elapsedSec / chunksUploaded * (totalChunks - chunksUploaded);
+                console.log(
+                  `[UPLOAD] ${originalname} | chunk ${chunksUploaded}/${totalChunks} (${chunkMB}MB in ${chunkMs}ms @ ${chunkSpeed}MB/s) | avg ${mbps}MB/s | ETA ${eta.toFixed(0)}s`
+                );
               },
-              { retries: 3, minTimeout: 1000, factor: 2 }
+              { retries: 3, minTimeout: 500, factor: 1.5 }
             )
           )
         );
@@ -151,7 +171,12 @@ app.post('/api/upload', authMiddleware, upload.single('file'), async (req, res) 
       fs.closeSync(fd);
     }
 
+    const totalSec = ((Date.now() - uploadStart) / 1000).toFixed(1);
+    const avgMbps = ((size / 1024 / 1024) / totalSec).toFixed(2);
+    console.log(`[UPLOAD] ${originalname} — done in ${totalSec}s | avg ${avgMbps}MB/s | ${totalChunks} chunks | concurrency ${DISCORD_CONCURRENCY} | bots ${clients.length}`);
+
     fileRecord.chunkMessageIds = chunkMessageIds;
+    fileRecord.chunkChannelIds = chunkChannelIds;
     fileRecord.status = 'complete';
     await fileRecord.save();
 
@@ -202,6 +227,69 @@ app.get('/api/upload-progress/:fileId', (req, res) => {
   res.json(progress);
 });
 
+async function streamFileToResponse(fileRecord, res) {
+  const isEnc = fileRecord.isEncrypted !== false;
+  const totalChunks = fileRecord.chunkMessageIds.length;
+  const pending = new Map();
+  let nextToWrite = 0;
+
+  async function fetchChunk(i) {
+    const msgId = fileRecord.chunkMessageIds[i];
+    const channelId = (fileRecord.chunkChannelIds && fileRecord.chunkChannelIds[i]) || process.env.DISCORD_CHANNEL_ID;
+    return pRetry(
+      async () => {
+        const bot = getNextBot();
+        const ch = getChannel(bot.client, channelId);
+        const msg = await ch.messages.fetch(msgId);
+        const attachment = msg.attachments.first();
+        if (!attachment) throw new Error(`No attachment on chunk ${i}`);
+        const { data } = await axios.get(attachment.url, { responseType: 'arraybuffer', timeout: 60000 });
+        const chunkBuf = Buffer.from(data);
+        return isEnc ? serverDecrypt(chunkBuf) : chunkBuf;
+      },
+      { retries: 3, minTimeout: 500, factor: 1.5 }
+    );
+  }
+
+  // Fetch up to DISCORD_CONCURRENCY chunks ahead, write in order as they resolve
+  const limit = pLimit(DISCORD_CONCURRENCY);
+
+  await new Promise((resolve, reject) => {
+    let fetched = 0;
+    let written = 0;
+    let failed = false;
+
+    function tryWrite() {
+      while (pending.has(nextToWrite)) {
+        const buf = pending.get(nextToWrite);
+        pending.delete(nextToWrite);
+        nextToWrite++;
+        written++;
+        res.write(buf);
+        if (written === totalChunks) resolve();
+      }
+    }
+
+    for (let i = 0; i < totalChunks; i++) {
+      const idx = i;
+      limit(async () => {
+        if (failed) return;
+        try {
+          const buf = await fetchChunk(idx);
+          fetched++;
+          pending.set(idx, buf);
+          tryWrite();
+        } catch (err) {
+          failed = true;
+          reject(err);
+        }
+      });
+    }
+  });
+
+  res.end();
+}
+
 // GET /api/files
 app.get('/api/files', authMiddleware, async (req, res) => {
   const files = await File.find({ status: 'complete', userId: req.user.userId })
@@ -218,36 +306,13 @@ app.get('/api/download/:fileId', authMiddleware, async (req, res) => {
     return res.status(404).json({ error: 'File not found', code: 'NOT_FOUND' });
   }
 
-  const channel = getChannel();
-  const isEnc = fileRecord.isEncrypted !== false;
   const mime = fileRecord.originalMimeType || fileRecord.mimeType || 'application/octet-stream';
-
   res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileRecord.originalName)}"`);
   res.setHeader('Content-Type', mime);
+  res.setHeader('Content-Length', fileRecord.totalSize);
 
   try {
-    for (let i = 0; i < fileRecord.chunkMessageIds.length; i++) {
-      const msgId = fileRecord.chunkMessageIds[i];
-
-      await pRetry(
-        async () => {
-          const msg = await channel.messages.fetch(msgId);
-          const attachment = msg.attachments.first();
-          if (!attachment) throw new Error(`No attachment on chunk ${i}`);
-
-          const { data } = await axios.get(attachment.url, {
-            responseType: 'arraybuffer',
-            timeout: 60000,
-          });
-
-          const chunkBuf = Buffer.from(data);
-          res.write(isEnc ? serverDecrypt(chunkBuf) : chunkBuf);
-        },
-        { retries: 3, minTimeout: 1000, factor: 2 }
-      );
-    }
-
-    res.end();
+    await streamFileToResponse(fileRecord, res);
   } catch (err) {
     console.error('[DOWNLOAD ERROR]', { fileId: req.params.fileId, error: err.message, stack: err.stack });
     if (!res.headersSent) {
@@ -488,29 +553,13 @@ app.get('/api/share/:shareToken/download', async (req, res) => {
   link.downloadCount += 1;
   await link.save();
 
-  const channel = getChannel();
-  const isEnc = fileRecord.isEncrypted !== false;
   const mime = fileRecord.originalMimeType || fileRecord.mimeType || 'application/octet-stream';
-
   res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileRecord.originalName)}"`);
   res.setHeader('Content-Type', mime);
+  res.setHeader('Content-Length', fileRecord.totalSize);
 
   try {
-    for (let i = 0; i < fileRecord.chunkMessageIds.length; i++) {
-      const msgId = fileRecord.chunkMessageIds[i];
-      await pRetry(
-        async () => {
-          const msg = await channel.messages.fetch(msgId);
-          const attachment = msg.attachments.first();
-          if (!attachment) throw new Error(`No attachment on chunk ${i}`);
-          const { data } = await axios.get(attachment.url, { responseType: 'arraybuffer', timeout: 60000 });
-          const chunkBuf = Buffer.from(data);
-          res.write(isEnc ? serverDecrypt(chunkBuf) : chunkBuf);
-        },
-        { retries: 3, minTimeout: 1000, factor: 2 }
-      );
-    }
-    res.end();
+    await streamFileToResponse(fileRecord, res);
   } catch (err) {
     console.error('[SHARE DOWNLOAD ERROR]', { shareToken: req.params.shareToken, error: err.message });
     if (!res.headersSent) {
@@ -753,33 +802,13 @@ app.get('/api/share/bulk/:shareToken/download/:fileId', async (req, res) => {
     return res.status(404).json({ error: 'File not found', code: 'NOT_FOUND' });
   }
 
-  const channel = getChannel();
-  const isEnc = fileRecord.isEncrypted !== false;
   const mime = fileRecord.originalMimeType || fileRecord.mimeType || 'application/octet-stream';
-
   res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileRecord.originalName)}"`);
   res.setHeader('Content-Type', mime);
-  if (isEnc) {
-    res.setHeader('X-Encryption', 'client');
-    res.setHeader('X-Original-MimeType', mime);
-  }
+  res.setHeader('Content-Length', fileRecord.totalSize);
 
   try {
-    for (let i = 0; i < fileRecord.chunkMessageIds.length; i++) {
-      const msgId = fileRecord.chunkMessageIds[i];
-      await pRetry(
-        async () => {
-          const msg = await channel.messages.fetch(msgId);
-          const attachment = msg.attachments.first();
-          if (!attachment) throw new Error(`No attachment on chunk ${i}`);
-          const { data } = await axios.get(attachment.url, { responseType: 'arraybuffer', timeout: 60000 });
-          const chunkBuf = Buffer.from(data);
-          res.write(isEnc ? serverDecrypt(chunkBuf) : chunkBuf);
-        },
-        { retries: 3, minTimeout: 1000, factor: 2 }
-      );
-    }
-    res.end();
+    await streamFileToResponse(fileRecord, res);
   } catch (err) {
     console.error('[BULK DOWNLOAD ERROR]', { shareToken: req.params.shareToken, fileId: req.params.fileId, error: err.message });
     if (!res.headersSent) {

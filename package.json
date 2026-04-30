@@ -6,7 +6,7 @@
     "start:bot": "node bot/index.js",
     "start:server": "node server/index.js",
     "start:frontend": "cd frontend && npx next start",
-    "dev": "concurrently \"nodemon bot/index.js\" \"nodemon server/index.js\" \"cd frontend && npx next dev\"",
+    "dev": "concurrently \"nodemon server/index.js\" \"cd frontend && npx next dev\"",
     "dev:server": "nodemon server/index.js",
     "dev:bot": "nodemon bot/index.js"
   },
